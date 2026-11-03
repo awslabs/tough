@@ -1,11 +1,11 @@
 use crate::error::{self, Result};
 use crate::fetch::{fetch_max_size, fetch_sha256};
-use crate::schema::{RoleType, Target};
+use crate::schema::{RoleType, Root, Signed, Target};
 use crate::transport::IntoVec;
 use crate::{encode_filename, Prefix, Repository, TargetName};
 use bytes::Bytes;
 use futures::Stream;
-use snafu::{ensure, futures::TryStreamExt, OptionExt, ResultExt};
+use snafu::{ensure, futures::TryStreamExt, ResultExt};
 use std::path::Path;
 use std::pin::Pin;
 use tokio::io::AsyncWriteExt;
@@ -19,6 +19,10 @@ impl Repository {
     /// * `targets_subset` is the list of targets to include in the cached repo. If no subset is
     ///   specified (`None`), then *all* targets are included in the cache.
     /// * `cache_root_chain` specifies whether or not we will cache all versions of `root.json`.
+    ///   Versions from the trusted root through the current one are written as they were verified
+    ///   during load. Older versions are fetched from the repository and cannot be authenticated
+    ///   against the trusted root, so a cached version older than the trusted root must not be
+    ///   used as a trust anchor.
     pub async fn cache<P1, P2, S>(
         &self,
         metadata_outdir: P1,
@@ -70,6 +74,10 @@ impl Repository {
     ///
     /// * `metadata_outdir` is the directory where cached metadata files will be saved.
     /// * `cache_root_chain` specifies whether or not we will cache all versions of `root.json`.
+    ///   Versions from the trusted root through the current one are written as they were verified
+    ///   during load. Older versions are fetched from the repository and cannot be authenticated
+    ///   against the trusted root, so a cached version older than the trusted root must not be
+    ///   used as a trust anchor.
     pub async fn cache_metadata<P>(&self, metadata_outdir: P, cache_root_chain: bool) -> Result<()>
     where
         P: AsRef<Path>,
@@ -94,28 +102,19 @@ impl Repository {
     where
         P: AsRef<Path>,
     {
-        self.cache_file_from_transport(
-            self.snapshot_filename().as_str(),
-            self.max_snapshot_size()?
-                .unwrap_or(self.limits.max_snapshot_size),
-            "timestamp.json",
+        write_metadata_file(
             &metadata_outdir,
+            &self.snapshot_filename(),
+            &self.snapshot_bytes,
         )
         .await?;
-        self.cache_file_from_transport(
-            self.targets_filename().as_str(),
-            self.limits.max_targets_size,
-            "max_targets_size argument",
+        write_metadata_file(
             &metadata_outdir,
+            &self.targets_filename(),
+            &self.targets_bytes,
         )
         .await?;
-        self.cache_file_from_transport(
-            "timestamp.json",
-            self.limits.max_timestamp_size,
-            "max_timestamp_size argument",
-            &metadata_outdir,
-        )
-        .await?;
+        write_metadata_file(&metadata_outdir, "timestamp.json", &self.timestamp_bytes).await?;
 
         for name in self.targets.signed.role_names() {
             if let Some(filename) = self.delegated_filename(name) {
@@ -132,19 +131,77 @@ impl Repository {
     }
 
     /// Cache all versions of root.json less than or equal to the current version.
+    ///
+    /// Versions from the trusted root through the current one are written as they were verified
+    /// during load. Older versions are fetched using `Transport`, and each one must be signed by a
+    /// threshold of its own keys and must sign the next newer version. These checks do not
+    /// verify older versions against the trusted root; a client that loads the cached repository
+    /// verifies them from its own trusted root.
     async fn cache_root_chain<P>(&self, outdir: P) -> Result<()>
     where
         P: AsRef<Path>,
     {
-        for ver in (1..=self.root.signed.version.get()).rev() {
-            let root_json_filename = format!("{ver}.root.json");
-            self.cache_file_from_transport(
-                root_json_filename.as_str(),
+        let mut newer_root: Signed<Root> = serde_json::from_slice(&self.trusted_root_bytes)
+            .context(error::ParseTrustedMetadataSnafu)?;
+        let trusted_version = newer_root.signed.version.get();
+
+        let mut older_roots = Vec::new();
+        for ver in (1..trusted_version).rev() {
+            let filename = format!("{ver}.root.json");
+            let url =
+                self.metadata_base_url
+                    .join(&filename)
+                    .with_context(|_| error::JoinUrlSnafu {
+                        path: filename.clone(),
+                        url: self.metadata_base_url.clone(),
+                    })?;
+            let data = fetch_max_size(
+                self.transport.as_ref(),
+                url.clone(),
                 self.limits.max_root_size,
                 "max_root_size argument",
-                &outdir,
             )
-            .await?;
+            .await?
+            .into_vec()
+            .await
+            .context(error::TransportSnafu { url })?;
+            let root: Signed<Root> =
+                serde_json::from_slice(&data).context(error::ParseMetadataSnafu {
+                    role: RoleType::Root,
+                })?;
+            ensure!(
+                root.signed.version.get() == ver,
+                error::VersionMismatchSnafu {
+                    role: RoleType::Root,
+                    fetched: root.signed.version,
+                    expected: ver,
+                }
+            );
+            root.signed
+                .verify_role(&root)
+                .context(error::VerifyMetadataSnafu {
+                    role: RoleType::Root,
+                })?;
+            root.signed
+                .verify_role(&newer_root)
+                .context(error::VerifyMetadataSnafu {
+                    role: RoleType::Root,
+                })?;
+            older_roots.push((filename, data));
+            newer_root = root;
+        }
+
+        for (ver, data) in self.updated_root_bytes.iter().rev() {
+            write_metadata_file(&outdir, &format!("{ver}.root.json"), data).await?;
+        }
+        write_metadata_file(
+            &outdir,
+            &format!("{trusted_version}.root.json"),
+            &self.trusted_root_bytes,
+        )
+        .await?;
+        for (filename, data) in &older_roots {
+            write_metadata_file(&outdir, filename, data).await?;
         }
         Ok(())
     }
@@ -184,58 +241,6 @@ impl Repository {
         }
     }
 
-    /// Copies a file using `Transport` to `outdir`.
-    async fn cache_file_from_transport<P: AsRef<Path>>(
-        &self,
-        filename: &str,
-        max_size: u64,
-        max_size_specifier: &'static str,
-        outdir: P,
-    ) -> Result<()> {
-        let url = self
-            .metadata_base_url
-            .join(filename)
-            .with_context(|_| error::JoinUrlSnafu {
-                path: filename,
-                url: self.metadata_base_url.clone(),
-            })?;
-        let stream = fetch_max_size(
-            self.transport.as_ref(),
-            url.clone(),
-            max_size,
-            max_size_specifier,
-        )
-        .await?;
-        let outdir_canonical =
-            tokio::fs::canonicalize(outdir.as_ref())
-                .await
-                .context(error::AbsolutePathSnafu {
-                    path: outdir.as_ref(),
-                })?;
-        let outpath = outdir_canonical.join(filename);
-        ensure!(
-            outpath.starts_with(&outdir_canonical),
-            error::InvalidTargetNameSnafu {
-                inner: format!("root filename '{filename}' escapes output directory"),
-            }
-        );
-        let root_file_data = stream
-            .into_vec()
-            .await
-            .context(error::TransportSnafu { url })?;
-        let mut file = tokio::fs::File::create(&outpath)
-            .await
-            .context(error::CacheFileWriteSnafu { path: &outpath })?;
-        file.write_all(&root_file_data)
-            .await
-            .context(error::CacheFileWriteSnafu {
-                path: outpath.clone(),
-            })?;
-        file.flush()
-            .await
-            .context(error::CacheFileWriteSnafu { path: outpath })
-    }
-
     /// Saves a signed target to the specified `outdir`. Retains the digest-prepended filename if
     /// consistent snapshots are used.
     async fn cache_target<P: AsRef<Path>>(&self, outdir: P, name: &TargetName) -> Result<()> {
@@ -249,20 +254,6 @@ impl Repository {
             },
         )
         .await
-    }
-
-    /// Gets the max size of the snapshot.json file as specified by the timestamp file.
-    fn max_snapshot_size(&self) -> Result<Option<u64>> {
-        let snapshot_meta =
-            self.timestamp()
-                .signed
-                .meta
-                .get("snapshot.json")
-                .context(error::MetaMissingSnafu {
-                    file: "snapshot.json",
-                    role: RoleType::Timestamp,
-                })?;
-        Ok(snapshot_meta.length)
     }
 
     /// Prepends the target digest to the name if using consistent snapshots. Returns both the
@@ -325,4 +316,32 @@ impl Repository {
             .context(error::TransportSnafu { url }),
         ))
     }
+}
+
+/// Writes `data` to `filename` in `outdir`.
+async fn write_metadata_file<P: AsRef<Path>>(outdir: P, filename: &str, data: &[u8]) -> Result<()> {
+    let outdir_canonical =
+        tokio::fs::canonicalize(outdir.as_ref())
+            .await
+            .context(error::AbsolutePathSnafu {
+                path: outdir.as_ref(),
+            })?;
+    let outpath = outdir_canonical.join(filename);
+    ensure!(
+        outpath.starts_with(&outdir_canonical),
+        error::InvalidTargetNameSnafu {
+            inner: format!("metadata filename '{filename}' escapes output directory"),
+        }
+    );
+    let mut file = tokio::fs::File::create(&outpath)
+        .await
+        .context(error::CacheFileWriteSnafu { path: &outpath })?;
+    file.write_all(data)
+        .await
+        .context(error::CacheFileWriteSnafu {
+            path: outpath.clone(),
+        })?;
+    file.flush()
+        .await
+        .context(error::CacheFileWriteSnafu { path: outpath })
 }
