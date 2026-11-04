@@ -56,7 +56,7 @@ impl ToxicStaticHttpServer {
     /// Starts the HTTP server.
     pub(crate) async fn start(&mut self) -> Result<()> {
         // Stop any existing server
-        self.stop().ok();
+        self.stop().await;
 
         // Chance to inject 50 to 200 milliseconds of latency
         let latency_layer = LatencyLayer::new(LATENCY_PROBABILITY, 50..200);
@@ -81,14 +81,20 @@ impl ToxicStaticHttpServer {
         Ok(())
     }
 
-    /// Attempts to kill the running server, if there is one.
-    ///
-    /// Succeeds if the server is killed successfully or if it isn't/was never running.
-    pub(crate) fn stop(&mut self) -> Result<()> {
+    /// Stops the running server, if there is one, and waits until its listener has been closed.
+    pub(crate) async fn stop(&mut self) {
+        if let Some(server) = self.running_server.take() {
+            server.abort();
+            let _ = server.await;
+        }
+    }
+}
+
+impl Drop for ToxicStaticHttpServer {
+    fn drop(&mut self) {
         if let Some(server) = self.running_server.take() {
             server.abort();
         }
-        Ok(())
     }
 }
 

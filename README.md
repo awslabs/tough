@@ -5,7 +5,7 @@
 **tuftool** is a Rust command-line utility for generating and signing TUF repositories.
 
 ## Integration Testing
-Integration tests require, `noxious`, which is installed when running `make integ`.
+Integration tests are run with `make integ`.
 
 ## Documentation
 See [tough - Rust](https://docs.rs/tough/) for the latest `tough` library documentation.
