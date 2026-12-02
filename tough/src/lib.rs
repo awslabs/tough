@@ -73,7 +73,7 @@ use jiff::Timestamp as JiffTimestamp;
 use log::warn;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use snafu::{ensure, OptionExt, ResultExt};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use tokio::fs::{canonicalize, create_dir_all};
@@ -326,6 +326,11 @@ pub struct Repository {
     metadata_base_url: Url,
     targets_base_url: Url,
     expiration_enforcement: ExpirationEnforcement,
+    trusted_root_bytes: Vec<u8>,
+    updated_root_bytes: BTreeMap<u64, Vec<u8>>,
+    timestamp_bytes: Vec<u8>,
+    snapshot_bytes: Vec<u8>,
+    targets_bytes: Vec<u8>,
     delegated_metadata_bytes: std::collections::HashMap<String, Vec<u8>>,
 }
 
@@ -343,7 +348,7 @@ impl Repository {
         let update_start = datastore.system_time().await?;
 
         // 0. Load the trusted root metadata file + 1. Update the root metadata file
-        let root = load_root(
+        let (root, trusted_root_bytes, updated_root_bytes) = load_root(
             transport.as_ref(),
             loader.root,
             &datastore,
@@ -356,7 +361,7 @@ impl Repository {
         .await?;
 
         // 2. Download the timestamp metadata file
-        let timestamp = load_timestamp(
+        let (timestamp, timestamp_bytes) = load_timestamp(
             transport.as_ref(),
             &root,
             &datastore,
@@ -368,7 +373,7 @@ impl Repository {
         .await?;
 
         // 3. Download the snapshot metadata file
-        let snapshot = load_snapshot(
+        let (snapshot, snapshot_bytes) = load_snapshot(
             transport.as_ref(),
             &root,
             &timestamp,
@@ -381,7 +386,7 @@ impl Repository {
         .await?;
 
         // 4. Download the targets metadata file
-        let (targets, delegated_metadata_bytes) = load_targets(
+        let (targets, targets_bytes, delegated_metadata_bytes) = load_targets(
             transport.as_ref(),
             &root,
             &snapshot,
@@ -416,6 +421,11 @@ impl Repository {
             metadata_base_url,
             targets_base_url,
             expiration_enforcement,
+            trusted_root_bytes,
+            updated_root_bytes,
+            timestamp_bytes,
+            snapshot_bytes,
+            targets_bytes,
             delegated_metadata_bytes,
         })
     }
@@ -684,7 +694,8 @@ fn parse_url(url: Url) -> Result<Url> {
 }
 
 /// Steps 0 and 1 of the client application, which load the current root metadata file based on a
-/// trusted root metadata file.
+/// trusted root metadata file. Also returns the raw bytes of the trusted root, and of each newer
+/// root version through the current one, keyed by version.
 #[expect(clippy::too_many_arguments)]
 #[allow(clippy::needless_continue)]
 async fn load_root<R: AsRef<[u8]>>(
@@ -696,19 +707,21 @@ async fn load_root<R: AsRef<[u8]>>(
     metadata_base_url: &Url,
     expiration_enforcement: ExpirationEnforcement,
     update_start: &JiffTimestamp,
-) -> Result<Signed<Root>> {
+) -> Result<(Signed<Root>, Vec<u8>, BTreeMap<u64, Vec<u8>>)> {
     // 5.2. Load the trusted root metadata file. We assume that a good, trusted copy of this file was
     //    shipped with the package manager or software updater using an out-of-band process. Note
     //    that the expiration of the trusted root metadata file does not matter, because we will
     //    attempt to update it in the next step.
+    let trusted_root_bytes = root.as_ref().to_vec();
     let mut root: Signed<Root> =
-        serde_json::from_slice(root.as_ref()).context(error::ParseTrustedMetadataSnafu)?;
+        serde_json::from_slice(&trusted_root_bytes).context(error::ParseTrustedMetadataSnafu)?;
     root.signed
         .verify_role(&root)
         .context(error::VerifyTrustedMetadataSnafu)?;
 
     // Used in step 5.3
     let original_root_version = root.signed.version.get();
+    let mut updated_root_bytes = BTreeMap::new();
 
     // Used in step 1.9
     let original_timestamp_keys = root
@@ -808,6 +821,7 @@ async fn load_root<R: AsRef<[u8]>>(
                 // 5.3.7. Set the trusted root metadata file to the new root metadata file.
                 //
                 // (This is where version N+1 becomes version N.)
+                updated_root_bytes.insert(new_root.signed.version.get(), data);
                 root = new_root;
 
                 // 5.3.8. Persist root metadata. The client MUST write the file to non-volatile storage
@@ -856,10 +870,11 @@ async fn load_root<R: AsRef<[u8]>>(
     // (This is done by checking the value of root.signed.consistent_snapshot throughout this
     // library.)
 
-    Ok(root)
+    Ok((root, trusted_root_bytes, updated_root_bytes))
 }
 
-/// Step 2 of the client application, which loads the timestamp metadata file.
+/// Step 2 of the client application, which loads the timestamp metadata file. Also returns the
+/// raw bytes of the file.
 async fn load_timestamp(
     transport: &dyn Transport,
     root: &Signed<Root>,
@@ -868,7 +883,7 @@ async fn load_timestamp(
     metadata_base_url: &Url,
     expiration_enforcement: ExpirationEnforcement,
     update_start: &JiffTimestamp,
-) -> Result<Signed<Timestamp>> {
+) -> Result<(Signed<Timestamp>, Vec<u8>)> {
     // 2. Download the timestamp metadata file, up to Y number of bytes (because the size is
     //    unknown.) The value for Y is set by the authors of the application using TUF. For
     //    example, Y may be tens of kilobytes. The filename used to download the timestamp metadata
@@ -978,10 +993,11 @@ async fn load_timestamp(
     // Now that everything seems okay, write the timestamp file to the datastore.
     datastore.create("timestamp.json", &timestamp).await?;
 
-    Ok(timestamp)
+    Ok((timestamp, data))
 }
 
-/// Step 3 of the client application, which loads the snapshot metadata file.
+/// Step 3 of the client application, which loads the snapshot metadata file. Also returns the raw
+/// bytes of the file.
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn load_snapshot(
     transport: &dyn Transport,
@@ -992,7 +1008,7 @@ async fn load_snapshot(
     metadata_base_url: &Url,
     expiration_enforcement: ExpirationEnforcement,
     update_start: &JiffTimestamp,
-) -> Result<Signed<Snapshot>> {
+) -> Result<(Signed<Snapshot>, Vec<u8>)> {
     // 3. Download snapshot metadata file, up to the number of bytes specified in the timestamp
     //    metadata file. If consistent snapshots are not used (see Section 7), then the filename
     //    used to download the snapshot metadata file is of the fixed form FILENAME.EXT (e.g.,
@@ -1172,10 +1188,11 @@ async fn load_snapshot(
     // Now that everything seems okay, write the snapshot file to the datastore.
     datastore.create("snapshot.json", &snapshot).await?;
 
-    Ok(snapshot)
+    Ok((snapshot, data))
 }
 
-/// Step 4 of the client application, which loads the targets metadata file.
+/// Step 4 of the client application, which loads the targets metadata file. Also returns the raw
+/// bytes of the file and of each delegated targets metadata file.
 #[expect(clippy::too_many_arguments)]
 async fn load_targets(
     transport: &dyn Transport,
@@ -1188,6 +1205,7 @@ async fn load_targets(
     update_start: &JiffTimestamp,
 ) -> Result<(
     Signed<crate::schema::Targets>,
+    Vec<u8>,
     std::collections::HashMap<String, Vec<u8>>,
 )> {
     // 4. Download the top-level targets metadata file, up to either the number of bytes specified
@@ -1307,7 +1325,7 @@ async fn load_targets(
     // This validation can only be done from the top level targets.json role. This check verifies
     // that each target's delegate hierarchy is a match (i.e. it's delegate ownership is valid).
     targets.signed.validate().context(error::InvalidPathSnafu)?;
-    Ok((targets, delegated_metadata_bytes))
+    Ok((targets, data, delegated_metadata_bytes))
 }
 
 // Follow the paths of delegations starting with the top level targets.json delegation
@@ -1338,7 +1356,7 @@ async fn load_delegations(
         let role_meta = snapshot
             .signed
             .meta
-            .get(&format!("{}.json", &delegated_role.name));
+            .get(&format!("{}.json", delegated_role.name));
 
         if role_meta.is_none() {
             // 5.6.7: If any metadata requested in steps 5.6.7.1 - 5.6.7.2 cannot be downloaded nor validated, end the search and report that the target cannot be found.
@@ -1349,7 +1367,7 @@ async fn load_delegations(
         let path = if consistent_snapshot {
             format!(
                 "{}.{}.json",
-                &role_meta.version,
+                role_meta.version,
                 encode_filename(&delegated_role.name)
             )
         } else {
