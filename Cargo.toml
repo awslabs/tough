@@ -12,7 +12,8 @@ members = [
 assert_cmd = "2.2"
 async-recursion = "1"
 async-trait = "0.1"
-aws-config = { version = "1", default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio"] }
+# >= 1.13.3 for BehaviorVersion::v2026_11_17
+aws-config = { version = "1.13.3", default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio"] }
 aws-lc-rs = "1"
 aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -31,7 +32,7 @@ hex = "0.4"
 hex-literal = "1.1"
 http = "1"
 httptest = "0.16"
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 log = "0.4"
 maplit = "1"
 pem = "4"
@@ -49,7 +50,6 @@ simplelog = "0.12"
 snafu = "0.9"
 tempfile = "3"
 tokio = "1"
-tokio-test = "0.4"
 tokio-util = { version = "0.7", features = ["io"] }
 typed-path = "0.12"
 unicode-normalization = "0.1"
