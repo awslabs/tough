@@ -20,7 +20,7 @@ use tough::{Prefix, RepositoryLoader, TargetName};
 /// humans as a date.
 fn later() -> Timestamp {
     civil::date(2999, 1, 1)
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .unwrap()
         .timestamp()
 }
