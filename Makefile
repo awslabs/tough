@@ -29,23 +29,15 @@ build:
 	cargo test --locked
 
 
-# installs noxious-server
-# We currently build from a forked version, until such a point that the following are resolved:
-# https://github.com/oguzbilgener/noxious/issues/13
-# https://github.com/oguzbilgener/noxious/pull/14
-.PHONY: noxious
-noxious:
-	cargo install --locked --git https://github.com/cbgbt/noxious.git --tag v1.0.5
-
-# checks tough tests with and without the http feature. http testing requires noxious-server.
+# checks tough tests with and without the http feature.
 .PHONY: integ
-integ: noxious
+integ:
 	set +e
 	cargo test --manifest-path tough/Cargo.toml --features '' --locked
 	cargo test --manifest-path tough/Cargo.toml --features 'http' --features 'integ' --locked
 
 # tests tough fips features with and without the http feature.
-integ-fips: noxious
+integ-fips:
 	set +e
 	cargo test --manifest-path tough/Cargo.toml --features 'fips' --locked
 	cargo test --manifest-path tough/Cargo.toml --all-features --locked

@@ -11,7 +11,7 @@ allow = [
     # "CC0-1.0",
     "ISC",
     "MIT",
-    "OpenSSL",
+    # "OpenSSL",
     "Unlicense",
     "Unicode-3.0",
     "Zlib"
@@ -21,6 +21,8 @@ exceptions = [
     { name = "unicode-ident", version = "1.0.2", allow = ["MIT", "Apache-2.0", "Unicode-DFS-2016"] },
     # Explicitly allows CDLA-Permissive-2.0 being pulled in through reqwest's rustls dependency chain (which uses webpki)
     { name = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # aws-lc-fips-sys (pulled in by the `fips` feature) includes OpenSSL-licensed code
+    { name = "aws-lc-fips-sys", allow = ["OpenSSL"] },
 ]
 
 # https://github.com/hsivonen/encoding_rs The non-test code that isn't generated from the WHATWG data in this crate is
@@ -63,11 +65,6 @@ allow-wildcard-paths = true
 deny = [{ name = "ring" }]
 
 skip = [
-    # some libraries are using an older version of base64
-    { name = "base64", version = "=0.21" },
-    # the aws rust sdk is using an older version of http
-    { name = "http", version = "=0.2" },
-    { name = "http-body", version = "=0.4" },
     # aws-lc-rs uses an older version of untrusted
     { name = "untrusted", version = "=0.7.1" },
 ]

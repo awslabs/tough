@@ -156,8 +156,6 @@ mod http_integ {
             println!("{}:{} SUCCESSFULLY LOADED THE REPO {}", file!(), line!(), i,);
         }
 
-        integ_servers
-            .teardown()
-            .expect("failed to stop HTTP servers");
+        integ_servers.teardown().await;
     }
 }
