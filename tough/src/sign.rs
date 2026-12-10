@@ -166,11 +166,26 @@ impl Sign for SignKeyPair {
     }
 }
 
+const RING_ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+const RING_ED25519_PKCS8_MIDDLE: [u8; 5] = [0xa1, 0x23, 0x03, 0x21, 0x00];
+
+fn ed25519_from_ring_pkcs8(key: &[u8]) -> Option<Ed25519KeyPair> {
+    let key = key.strip_prefix(&RING_ED25519_PKCS8_PREFIX)?;
+    let (seed, key) = key.split_at_checked(32)?;
+    let public_key = key.strip_prefix(&RING_ED25519_PKCS8_MIDDLE)?;
+    Ed25519KeyPair::from_seed_and_public_key(seed, public_key).ok()
+}
+
 /// Parses a supplied keypair and if it is recognized, returns an object that
 /// implements the Sign trait
 /// Accepted Keys: ED25519 pkcs8, Ecdsa pkcs8, RSA
 pub fn parse_keypair(key: &[u8]) -> Result<impl Sign> {
     if let Ok(ed25519_key_pair) = Ed25519KeyPair::from_pkcs8(key) {
+        Ok(SignKeyPair::ED25519(ed25519_key_pair))
+    } else if let Some(ed25519_key_pair) = ed25519_from_ring_pkcs8(key) {
         Ok(SignKeyPair::ED25519(ed25519_key_pair))
     } else if let Ok(ecdsa_key_pair) =
         EcdsaKeyPair::from_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, key)

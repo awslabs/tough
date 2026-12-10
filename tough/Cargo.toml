@@ -11,7 +11,7 @@ edition = "2018"
 [dependencies]
 async-recursion = "1"
 async-trait = "0.1"
-aws-lc-rs = "1"
+aws-lc-rs = "1.18"
 bytes = "1"
 dyn-clone = "1"
 futures = "0.3"
