@@ -1,9 +1,11 @@
 //! Provides a wrapper and traits for abstracting over decoded keys or different types.
 
-use crate::schema::error::{self, Error};
+use crate::schema::error::{self, Compat, Error};
 use crate::schema::spki;
+use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_44, ML_DSA_65, ML_DSA_87};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
-use snafu::ResultExt;
+use snafu::{ensure, ResultExt};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -149,6 +151,31 @@ impl Decode for EcdsaFlex {
 impl Encode for EcdsaFlex {
     fn encode(b: &[u8]) -> String {
         EcdsaPem::encode(b)
+    }
+}
+
+/// [`Decode`] implementation for PEM-encoded ML-DSA public keys.
+///
+/// The key must be a `SubjectPublicKeyInfo` document as defined for ML-DSA in RFC 9881. Unlike the
+/// other PEM decoders, the decoded bytes are the complete DER-encoded `SubjectPublicKeyInfo`
+/// document, which keeps the parameter set of the key.
+#[derive(Debug, Clone, Copy)]
+pub struct MlDsaPem;
+
+impl Decode for MlDsaPem {
+    fn decode(s: &str) -> Result<Vec<u8>, Error> {
+        let pem = pem::parse(s)
+            .map_err(Compat)
+            .context(error::PemDecodeSnafu)?;
+        let der = pem.contents();
+        let is_spki = [&ML_DSA_44, &ML_DSA_65, &ML_DSA_87].iter().any(|alg| {
+            ParsedPublicKey::new(*alg, der)
+                .ok()
+                .and_then(|key| AsDer::<PublicKeyX509Der<'_>>::as_der(&key).ok())
+                .is_some_and(|spki| spki.as_ref() == der)
+        });
+        ensure!(is_spki, error::SpkiDecodeSnafu);
+        Ok(der.to_vec())
     }
 }
 
