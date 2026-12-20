@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- Verify ML-DSA-44/65/87 signatures (FIPS 204) as defined by TAP 21: keytype `ml-dsa`, schemes `ml-dsa-{44,65,87}/1`, public keys as PEM `SubjectPublicKeyInfo`, as written by go-tuf
+
+### Fixes
+- Keep reading Ed25519 keys in the PKCS#8 v2 layout that ring 0.16 wrote, which AWS-LC no longer parses
+
+### Changes
+- `aws-lc-rs` 1.18 or later is required (stable ML-DSA)
+
 ## [0.24.1] - 2026-12-08
 ### Fixes
 - `Repository::cache()` and `Repository::cache_metadata()` now write the metadata already loaded by the repository instead of downloading it again [#963]

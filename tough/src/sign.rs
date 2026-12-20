@@ -167,10 +167,31 @@ impl Sign for SignKeyPair {
 }
 
 /// Parses a supplied keypair and if it is recognized, returns an object that
+/// The PKCS#8 v2 layout that ring 0.16 wrote for Ed25519 keys: the public key sits in a constructed
+/// `[1]` that wraps a BIT STRING, where RFC 5958 asks for a primitive `[1]`. Older tuftool versions
+/// generated such keys and AWS-LC no longer parses them, so read the seed and public key from the
+/// fixed layout; `from_seed_and_public_key` checks that the two belong together.
+const RING_V2_ED25519_PREFIX: [u8; 16] = [
+    0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+const RING_V2_ED25519_MIDDLE: [u8; 5] = [0xa1, 0x23, 0x03, 0x21, 0x00];
+
+fn parse_ring_v2_ed25519(key: &[u8]) -> Option<Ed25519KeyPair> {
+    let rest = key.strip_prefix(&RING_V2_ED25519_PREFIX[..])?;
+    if rest.len() != 32 + RING_V2_ED25519_MIDDLE.len() + 32 {
+        return None;
+    }
+    let (seed, rest) = rest.split_at(32);
+    let public = rest.strip_prefix(&RING_V2_ED25519_MIDDLE[..])?;
+    Ed25519KeyPair::from_seed_and_public_key(seed, public).ok()
+}
+
 /// implements the Sign trait
 /// Accepted Keys: ED25519 pkcs8, Ecdsa pkcs8, RSA
 pub fn parse_keypair(key: &[u8]) -> Result<impl Sign> {
     if let Ok(ed25519_key_pair) = Ed25519KeyPair::from_pkcs8(key) {
+        Ok(SignKeyPair::ED25519(ed25519_key_pair))
+    } else if let Some(ed25519_key_pair) = parse_ring_v2_ed25519(key) {
         Ok(SignKeyPair::ED25519(ed25519_key_pair))
     } else if let Ok(ecdsa_key_pair) =
         EcdsaKeyPair::from_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, key)
@@ -192,5 +213,26 @@ pub fn parse_keypair(key: &[u8]) -> Result<impl Sign> {
         }
     } else {
         error::KeyUnrecognizedSnafu.fail()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tests/data/targetskey` is an Ed25519 key in ring 0.16's PKCS#8 v2 layout.
+    #[test]
+    fn parses_ring_v2_ed25519_key() {
+        let key = include_bytes!("../tests/data/targetskey");
+        assert!(parse_ring_v2_ed25519(key).is_some());
+        assert!(parse_keypair(key).is_ok());
+    }
+
+    #[test]
+    fn ring_v2_ed25519_public_key_must_match() {
+        let mut key = include_bytes!("../tests/data/targetskey").to_vec();
+        let last = key.len() - 1;
+        key[last] ^= 1;
+        assert!(parse_ring_v2_ed25519(&key).is_none());
     }
 }

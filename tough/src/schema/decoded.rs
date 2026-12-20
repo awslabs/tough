@@ -92,13 +92,13 @@ pub struct RsaPem;
 
 impl Decode for RsaPem {
     fn decode(s: &str) -> Result<Vec<u8>, Error> {
-        spki::decode(spki::OID_RSA_ENCRYPTION, None, s)
+        spki::decode(spki::OID_RSA_ENCRYPTION, spki::Params::Null, s)
     }
 }
 
 impl Encode for RsaPem {
     fn encode(b: &[u8]) -> String {
-        spki::encode(spki::OID_RSA_ENCRYPTION, None, b)
+        spki::encode(spki::OID_RSA_ENCRYPTION, spki::Params::Null, b)
     }
 }
 
@@ -110,7 +110,7 @@ impl Decode for EcdsaPem {
     fn decode(s: &str) -> Result<Vec<u8>, Error> {
         spki::decode(
             spki::OID_EC_PUBLIC_KEY,
-            Some(spki::OID_EC_PARAM_SECP256R1),
+            spki::Params::Oid(spki::OID_EC_PARAM_SECP256R1),
             s,
         )
     }
@@ -120,9 +120,49 @@ impl Encode for EcdsaPem {
     fn encode(b: &[u8]) -> String {
         spki::encode(
             spki::OID_EC_PUBLIC_KEY,
-            Some(spki::OID_EC_PARAM_SECP256R1),
+            spki::Params::Oid(spki::OID_EC_PARAM_SECP256R1),
             b,
         )
+    }
+}
+
+/// A PEM-encoded ML-DSA public key (`SubjectPublicKeyInfo`, RFC 9881) of any parameter set. The parameter
+/// set is checked against the key's scheme when a signature is verified.
+#[derive(Debug, Clone, Copy)]
+pub struct MlDsaPem;
+
+impl MlDsaPem {
+    /// Public key lengths of ML-DSA-44, -65 and -87 (FIPS 204, table 2).
+    const SETS: [(&'static [u64], usize); 3] = [
+        (spki::OID_ML_DSA_44, 1312),
+        (spki::OID_ML_DSA_65, 1952),
+        (spki::OID_ML_DSA_87, 2592),
+    ];
+}
+
+impl Decode for MlDsaPem {
+    fn decode(s: &str) -> Result<Vec<u8>, Error> {
+        for (oid, len) in Self::SETS {
+            if let Ok(b) = spki::decode(oid, spki::Params::Absent, s) {
+                // the OID names the parameter set, so the key length must match it
+                return if b.len() == len {
+                    Ok(b)
+                } else {
+                    error::SpkiDecodeSnafu.fail()
+                };
+            }
+        }
+        error::SpkiDecodeSnafu.fail()
+    }
+}
+
+impl Encode for MlDsaPem {
+    fn encode(b: &[u8]) -> String {
+        let oid = Self::SETS
+            .iter()
+            .find(|(_, len)| *len == b.len())
+            .map_or(spki::OID_ML_DSA_65, |(oid, _)| oid);
+        spki::encode(oid, spki::Params::Absent, b)
     }
 }
 
@@ -240,5 +280,43 @@ impl<T> Ord for Decoded<T> {
 impl<T> Hash for Decoded<T> {
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.bytes.hash(hasher);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_pem() -> String {
+        let root: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/data/ml-dsa-65/metadata/1.root.json"
+        ))
+        .unwrap();
+        let keys = root["signed"]["keys"].as_object().unwrap();
+        let key = keys.values().next().unwrap();
+        key["keyval"]["public"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn ml_dsa_pem_round_trip() {
+        let pem = fixture_pem();
+        let bytes = MlDsaPem::decode(&pem).unwrap();
+        assert_eq!(bytes.len(), 1952);
+        // re-encoding the raw key gives go-tuf's PEM, byte for byte
+        assert_eq!(MlDsaPem::encode(&bytes).trim(), pem.trim());
+    }
+
+    #[test]
+    fn ml_dsa_pem_needs_absent_parameters() {
+        let bytes = MlDsaPem::decode(&fixture_pem()).unwrap();
+        let with_null = spki::encode(spki::OID_ML_DSA_65, spki::Params::Null, &bytes);
+        assert!(MlDsaPem::decode(&with_null).is_err());
+    }
+
+    #[test]
+    fn ml_dsa_pem_length_must_match_oid() {
+        let bytes = MlDsaPem::decode(&fixture_pem()).unwrap();
+        let wrong = spki::encode(spki::OID_ML_DSA_44, spki::Params::Absent, &bytes);
+        assert!(MlDsaPem::decode(&wrong).is_err());
     }
 }

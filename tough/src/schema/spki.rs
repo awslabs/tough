@@ -25,13 +25,28 @@ use untrusted::Input;
 pub(super) static OID_RSA_ENCRYPTION: &[u64] = &[1, 2, 840, 113_549, 1, 1, 1];
 pub(super) static OID_EC_PUBLIC_KEY: &[u64] = &[1, 2, 840, 10_045, 2, 1];
 pub(super) static OID_EC_PARAM_SECP256R1: &[u64] = &[1, 2, 840, 10_045, 3, 1, 7];
+pub(super) static OID_ML_DSA_44: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
+pub(super) static OID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
+pub(super) static OID_ML_DSA_87: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 19];
+
+/// The `parameters` field of an `AlgorithmIdentifier`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Params<'a> {
+    /// An ASN.1 NULL (RSA).
+    Null,
+    /// An OID (the named curve of an EC key).
+    Oid(&'a [u64]),
+    /// No parameters field at all (ML-DSA, RFC 9881).
+    Absent,
+}
 
 /// Wrap a bit string in a `SubjectPublicKeyInfo` document.
-pub(super) fn encode(algorithm_oid: &[u64], parameters_oid: Option<&[u64]>, b: &[u8]) -> String {
+pub(super) fn encode(algorithm_oid: &[u64], params: Params<'_>, b: &[u8]) -> String {
     let mut alg_ident = asn1_tag(der::Tag::OID, asn1_encode_oid(algorithm_oid));
-    alg_ident.extend(match parameters_oid {
-        Some(oid) => asn1_tag(der::Tag::OID, asn1_encode_oid(oid)),
-        None => asn1_tag(der::Tag::Null, Vec::new()),
+    alg_ident.extend(match params {
+        Params::Oid(oid) => asn1_tag(der::Tag::OID, asn1_encode_oid(oid)),
+        Params::Null => asn1_tag(der::Tag::Null, Vec::new()),
+        Params::Absent => Vec::new(),
     });
     let alg_ident = asn1_tag(der::Tag::Sequence, alg_ident);
 
@@ -53,11 +68,7 @@ pub(super) fn encode(algorithm_oid: &[u64], parameters_oid: Option<&[u64]>, b: &
 }
 
 /// Extract the bit string from a PEM-encoded `SubjectPublicKeyInfo` document.
-pub(super) fn decode(
-    algorithm_oid: &[u64],
-    parameters_oid: Option<&[u64]>,
-    input: &str,
-) -> Result<Vec<u8>> {
+pub(super) fn decode(algorithm_oid: &[u64], params: Params<'_>, input: &str) -> Result<Vec<u8>> {
     let pem = pem::parse(input)
         .map_err(Compat)
         .context(error::PemDecodeSnafu)?;
@@ -83,19 +94,24 @@ pub(super) fn decode(
                                     return Err(aws_lc_rs::error::Unspecified);
                                 }
 
-                                if let Some(parameters_oid) = parameters_oid {
-                                    let expected_tag_value =
-                                        der::expect_tag_and_get_value(input, der::Tag::OID)?;
-                                    let asn1_encode = asn1_encode_oid(parameters_oid);
-                                    let param_encode_oid: Input<'_> =
-                                        untrusted::Input::from(&asn1_encode);
-                                    if expected_tag_value.as_slice_less_safe()
-                                        != param_encode_oid.as_slice_less_safe()
-                                    {
-                                        return Err(aws_lc_rs::error::Unspecified);
+                                match params {
+                                    Params::Oid(parameters_oid) => {
+                                        let expected_tag_value =
+                                            der::expect_tag_and_get_value(input, der::Tag::OID)?;
+                                        let asn1_encode = asn1_encode_oid(parameters_oid);
+                                        let param_encode_oid: Input<'_> =
+                                            untrusted::Input::from(&asn1_encode);
+                                        if expected_tag_value.as_slice_less_safe()
+                                            != param_encode_oid.as_slice_less_safe()
+                                        {
+                                            return Err(aws_lc_rs::error::Unspecified);
+                                        }
                                     }
-                                } else {
-                                    der::expect_tag_and_get_value(input, der::Tag::Null)?;
+                                    Params::Null => {
+                                        der::expect_tag_and_get_value(input, der::Tag::Null)?;
+                                    }
+                                    // read_all fails if anything follows the OID
+                                    Params::Absent => {}
                                 }
                                 Ok(())
                             })
